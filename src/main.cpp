@@ -1,48 +1,4 @@
-#include <Arduino.h>
-
-//#define MY_DEBUG
-#define MY_SPLASH_SCREEN_DISABLED
-#define MY_TRANSPORT_UPLINK_CHECK_DISABLED
-#define MY_PARENT_NODE_IS_STATIC
-#define MY_PARENT_NODE_ID 0
-#define MY_RADIO_RF24
-#define MY_NODE_ID 5
-
-#include <Wire.h>
-#define CHILD_ID_TEMP 0
-#define CHILD_ID_HUM 1
-
-#include <MySensors.h>
-#include <AM2320_asukiaaa.h>
-#include <Adafruit_NeoPixel.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
-
-#define SCREEN_WIDTH 128 // OLED display width, in pixels
-#define SCREEN_HEIGHT 32 // OLED display height, in pixels
-// Declaration for an SSD1306 display connected to I2C (SDA, SCL pins)
-#define OLED_RESET -1 // Reset pin # (or -1 if sharing Arduino reset pin)
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
-
-/**************************************************/
-/****************** CONSTANTS *********************/
-/**************************************************/
-
-static const uint64_t UPDATE_INTERVAL = 5000;
-static const uint8_t FORCE_UPDATE_N_READS = 10;
-int Relay1Pin = 3;
-int Relay2Pin = 4;
-
-int LedPin = 6;
-
-/**************************************************/
-/****************** Forward declarations **********/
-/**************************************************/
-
-// void SetResolution();
-void SendTemperatureSensor();
-void ShowLeds();
-void ScreenRefresh();
+#include "main.h"
 
 /**************************************************/
 /****************** VARIABLES *********************/
@@ -55,68 +11,80 @@ uint8_t nNoUpdatesTemp;
 uint8_t nNoUpdatesHum;
 bool swState = false;
 AM2320_asukiaaa mySensor;
-Adafruit_NeoPixel strip = Adafruit_NeoPixel(2, LedPin, NEO_GRB + NEO_KHZ800);
-uint32_t Led1Color = strip.Color(10, 0, 0); // Red
-uint32_t Led2Color = strip.Color(0, 10, 0); // Green
-int lastDisplay = 0;
+Adafruit_NeoPixel strip = Adafruit_NeoPixel(2, LED_PIN, NEO_GRB + NEO_KHZ800);
+uint32_t Led1Color = COLOR_OFF;
+uint32_t Led2Color = COLOR_YELLOW;
+
+// Temperature control variables
+float minTemp;
+float maxTemp;
+
 /**************************************************/
 /****************** MESSAGES **********************/
 /**************************************************/
 
 MyMessage msgTemp(CHILD_ID_TEMP, V_TEMP);
 MyMessage msgHum(CHILD_ID_HUM, V_HUM);
+MyMessage msgMinTemp(CHILD_ID_MIN_TEMP, V_HVAC_SETPOINT_HEAT);
+MyMessage msgMaxTemp(CHILD_ID_MAX_TEMP, V_HVAC_SETPOINT_COOL);
 
 void presentation()
 {
   present(CHILD_ID_TEMP, S_TEMP);
   present(CHILD_ID_HUM, S_HUM);
+  present(CHILD_ID_MIN_TEMP, S_HVAC, "Min Temperature");
+  present(CHILD_ID_MAX_TEMP, S_HVAC, "Max Temperature");
 }
+
+/**************************************************/
+/****************** SETUP & LOOP ******************/
+/**************************************************/
 
 void setup()
 {
-  pinMode(Relay1Pin, OUTPUT);
-  pinMode(Relay2Pin, OUTPUT);
+  pinMode(RELAY1_PIN, OUTPUT);
+  pinMode(RELAY2_PIN, OUTPUT);
 
-  digitalWrite(Relay1Pin, LOW);
-  digitalWrite(Relay2Pin, LOW);
+  digitalWrite(RELAY1_PIN, HIGH);
+  digitalWrite(RELAY2_PIN, HIGH);
 
   strip.begin();
   strip.show(); // Initialize all pixels to 'off'
 
-  Serial.begin(9600);
+  Serial.begin(115200);
   while (!Serial)
   {
     delay(10);
   }
-  // Wire.begin(); // join i2c bus (address optional for master)
-  // SetResolution();
+
   delay(2000); // Wait 2 seconds before starting sequence
 
   Wire.begin();
   mySensor.setWire(&Wire);
+  
+  // Load temperature limits from EEPROM
+  LoadTemperatureLimits();
+  
   ShowLeds();
-  // SSD1306_SWITCHCAPVCC = generate display voltage from 3.3V internally
-  // SSD1306_EXTERNALVCC
-  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C))
-  { // Address 0x3C for 128x32
-    Serial.println(F("SSD1306 allocation failed"));
-    for (;;)
-      ; // Don't proceed, loop forever
-  }
 }
 
 void loop()
 {
   Serial.println("Looping...");
-  // digitalWrite(Relay1Pin, digitalRead(Relay1Pin) ^ 1); // toggle relay 1
-  // digitalWrite(Relay2Pin, digitalRead(Relay2Pin) ^ 1); // toggle relay 2
-  SendTemperatureSensor();
 
-  ScreenRefresh();
+  SendTemperatureSensor();
+  
+  // Control relay and LED based on temperature
+  ControlTemperature();
 
   ShowLeds();
+
   wait(UPDATE_INTERVAL);
 }
+
+/**************************************************/
+/****************** MySensors *********************/
+/**************************************************/
 
 void receive(const MyMessage &message)
 {
@@ -128,16 +96,46 @@ void receive(const MyMessage &message)
 
     if (message.sensor == 1)
     {
-      digitalWrite(Relay1Pin, level);
+      digitalWrite(RELAY1_PIN, level);
     }
     else if (message.sensor == 2)
     {
-      digitalWrite(Relay2Pin, level);
+      digitalWrite(RELAY2_PIN, level);
     }
     Serial.print("Set Relay ");
     Serial.print(message.sensor);
     Serial.print(" to ");
     Serial.println(swState ? "ON" : "OFF");
+  }
+  else if (message.sensor == CHILD_ID_MIN_TEMP && message.type == V_HVAC_SETPOINT_HEAT)
+  {
+    float newMinTemp = message.getFloat();
+    if (newMinTemp > 0 && newMinTemp < maxTemp)
+    {
+      minTemp = newMinTemp;
+      SaveTemperatureLimits(SAVE_MIN);
+      Serial.print("Min Temperature set to: ");
+      Serial.println(minTemp);
+    }
+    else
+    {
+      Serial.println("Invalid min temperature value");
+    }
+  }
+  else if (message.sensor == CHILD_ID_MAX_TEMP && message.type == V_HVAC_SETPOINT_COOL)
+  {
+    float newMaxTemp = message.getFloat();
+    if (newMaxTemp > minTemp)
+    {
+      maxTemp = newMaxTemp;
+      SaveTemperatureLimits(SAVE_MAX);
+      Serial.print("Max Temperature set to: ");
+      Serial.println(maxTemp);
+    }
+    else
+    {
+      Serial.println("Invalid max temperature value");
+    }
   }
 
   // Serial.println("received something: ");
@@ -164,111 +162,9 @@ void ShowLeds()
   strip.show();
 }
 
-// void SetResolution()
-// {
-//   if (ResolutionBits < 9 || ResolutionBits > 12)
-//     return;
-//   Wire.beginTransmission(tempAddress);
-//   Wire.write(B00000001);                 //addresses the configuration register
-//   Wire.write((ResolutionBits - 9) << 5); //writes the resolution bits
-//   Wire.endTransmission();
-
-//   Wire.beginTransmission(tempAddress); //resets to reading the temperature
-//   Wire.write((byte)0x00);
-//   Wire.endTransmission();
-// }
-
-// float GetTemperature()
-// {
-//   Wire.requestFrom(tempAddress, 2);
-//   byte MSB = Wire.read();
-//   byte LSB = Wire.read();
-
-//   int TemperatureSum = ((MSB << 8) | LSB) >> 4;
-
-//   float celsius = TemperatureSum * 0.0625;
-//   float fahrenheit = (1.8 * celsius) + 32;
-
-//   Serial.print("Celsius: ");
-//   Serial.println(celsius);
-//   Serial.print("Fahrenheit: ");
-//   Serial.println(fahrenheit);
-//   return celsius;
-// }
-
 /**************************************************/
 /**************** AUX. FUNCTIONS ******************/
 /**************************************************/
-
-void DrawData(String text, String value)
-{
-  Serial.print("Drawing data: ");
-  Serial.print(text);
-  Serial.print(" - ");
-  Serial.println(value);
-  Serial.println(display.getRotation());
-
-  display.clearDisplay();
-  display.setCursor(0, 0);
-  display.setTextSize(3);
-  display.setTextColor(WHITE);
-  display.println(value);
-
-  display.setTextSize(1);
-  display.setTextColor(WHITE);
-  display.println(text);
-
-  display.display();
-}
-
-void ScreenRefresh()
-{
-  Serial.println("Screen Refresh");
-  Serial.print("lastDisplay: ");
-  Serial.println(lastDisplay);
-  switch (lastDisplay)
-  {
-  case 0:
-    DrawData("Humidity", isnan(lastHum) ? "--.--" : String(lastHum, 1) + "%");
-    break;
-  case 1:
-    DrawData("Temperature", isnan(lastTemp) ? "--.--" : String(lastTemp, 1) + (char)247 + "C");
-    break;
-  default:
-    lastDisplay = 0;
-    break;
-  }
-  lastDisplay++;
-  if (lastDisplay > 1)
-  {
-    lastDisplay = 0;
-  }
-}
-
-// void SendTemperatureSensor()
-// {
-//   if (nNoUpdates < FORCE_UPDATE_N_READS)
-//   {
-//     nNoUpdates++;
-//   }
-//   else
-//   {
-//     nNoUpdates = 0;
-//     temperature = random(20, 25); // GetTemperature();
-//     humidity = random(40, 60);
-
-//     if (isnan(temperature))
-//     {
-//       Serial.println("Failed reading temperature from device!");
-//     }
-//     send(msgTemp.set(temperature, 1));
-//     send(msgHum.set(humidity, 1));
-//     // Serial.print("T: ");
-//     // Serial.print(temperature);
-//     // Serial.print(" H: ");
-//     // Serial.println(humidity);
-//   }
-// }
 
 void SendTemperatureSensor()
 {
@@ -325,6 +221,95 @@ void SendTemperatureSensor()
 #ifdef MY_DEBUG
       Serial.println("No Humidity change ");
 #endif
+    }
+  }
+}
+
+/**************************************************/
+/************ TEMPERATURE CONTROL *****************/
+/**************************************************/
+
+void LoadTemperatureLimits()
+{
+  // Check if EEPROM has been initialized
+  byte initFlag;
+  EEPROM.get(EEPROM_INIT_FLAG_ADDR, initFlag);
+  
+  if (initFlag != 0xAA)
+  {
+    // EEPROM not initialized, use default values (don't save to EEPROM)
+    minTemp = DEFAULT_MIN_TEMP;
+    maxTemp = DEFAULT_MAX_TEMP;
+    
+    Serial.println("Using default temperature values (not saved to EEPROM)");
+    Serial.print("Min Temp: ");
+    Serial.println(minTemp);
+    Serial.print("Max Temp: ");
+    Serial.println(maxTemp);
+  }
+  else
+  {
+    // Load values from EEPROM
+    EEPROM.get(EEPROM_MIN_TEMP_ADDR, minTemp);
+    EEPROM.get(EEPROM_MAX_TEMP_ADDR, maxTemp);
+    
+    Serial.println("Loaded temperature limits from EEPROM");
+    Serial.print("Min Temp: ");
+    Serial.println(minTemp);
+    Serial.print("Max Temp: ");
+    Serial.println(maxTemp);
+  }
+}
+
+void SaveTemperatureLimits(ParameterSaveMode mode)
+{
+  if (mode == SAVE_MIN || mode == SAVE_BOTH)
+  {
+    EEPROM.put(EEPROM_MIN_TEMP_ADDR, minTemp);
+    Serial.print("Min Temperature saved to EEPROM: ");
+    Serial.println(minTemp);
+  }
+  
+  if (mode == SAVE_MAX || mode == SAVE_BOTH)
+  {
+    EEPROM.put(EEPROM_MAX_TEMP_ADDR, maxTemp);
+    Serial.print("Max Temperature saved to EEPROM: ");
+    Serial.println(maxTemp);
+  }
+  
+  // Only set init flag when saving both values
+  if (mode == SAVE_BOTH)
+  {
+    EEPROM.put(EEPROM_INIT_FLAG_ADDR, (byte)0xAA);
+    Serial.println("EEPROM initialized");
+  }
+}
+
+void ControlTemperature()
+{
+  if (!isnan(temperature))
+  {
+    if (temperature < minTemp)
+    {
+      digitalWrite(RELAY1_PIN, LOW);
+      Led1Color = COLOR_BLUE;
+      Serial.print("Relay1 ON - Temp below min: ");
+      Serial.print(temperature);
+      Serial.print(" < ");
+      Serial.println(minTemp);
+    }
+    else if (temperature > maxTemp)
+    {
+      digitalWrite(RELAY1_PIN, HIGH);
+      Led1Color = COLOR_RED;
+      Serial.print("Relay1 OFF - Temp above max: ");
+      Serial.print(temperature);
+      Serial.print(" > ");
+      Serial.println(maxTemp);
+    }
+    else
+    {
+      Led1Color = COLOR_GREEN;
     }
   }
 }
